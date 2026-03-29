@@ -235,6 +235,271 @@ def get_kernel_cuda_2(results, path, alpha_arr, beta_arr, dim, dyadic_len, dyadi
         results[M_idx, lambda_] = lambda_sign(lambda_, dim) * alpha_arr[M_idx] * (shared_memory[prev_diag_idx + dyadic_dim] - 1)
 
 #####################################################################
+#get_coeff_cuda_3, get_kernel_cuda_3: optimised version of cuda_2
+# - Precomputed path increments (1 global read instead of 2)
+# - Batched lambda execution (multiple lambdas per block)
+# - Removed redundant syncthreads after index rotation
+#####################################################################
+def get_coeff_cuda_3(path, scaling_depth, dyadic_order_1, dyadic_order_2):
+    path_length = path.shape[0]
+    dim = path.shape[1]
+    max_lambda = 1 << dim
+
+    dyadic_len = ((path_length - 1) << dyadic_order_1) + 1
+    dyadic_dim = (dim << dyadic_order_2)
+
+    # Precompute path increments: avoids redundant global memory reads in kernel
+    delta_path = path[1:] - path[:-1]  # shape (path_length - 1, dim)
+
+    results = torch.empty((scaling_depth + 1, max_lambda), dtype=torch.float64, device='cuda')
+
+    beta = torch.linspace(0.1, 1, scaling_depth + 1, dtype=torch.float64, device='cuda') if scaling_depth > 0 else torch.ones(1, dtype=torch.float64, device='cuda')
+    alpha = get_alpha(beta, scaling_depth, dim, 'cuda')
+
+    num_anti_diag = dyadic_len + dyadic_dim
+
+    # Adaptive batching: pair two lambdas per block when there are enough blocks
+    # lpb=2 doubles warp utilization (e.g. 12→24 threads) while keeping block count high
+    lpb = 2 if max_lambda >= 16 else 1
+
+    num_lambda_groups = (max_lambda + lpb - 1) // lpb
+    sharedmem = lpb * 3 * (dyadic_dim + 1) * 8  # bytes
+
+    get_kernel_cuda_3[(scaling_depth + 1, num_lambda_groups), (dyadic_dim, lpb), 0, sharedmem](
+        results, delta_path, alpha, beta, dim, max_lambda,
+        dyadic_len, dyadic_dim, num_anti_diag, dyadic_order_1, dyadic_order_2, lpb
+    )
+
+    result = torch.sum(results)
+    return result * (0.5 ** dim)
+
+@cuda.jit('void(float64[:,:],float64[:,:],float64[:],float64[:],int64,int64,int64,int64,int64,int64,int64,int64)', fastmath=True)
+def get_kernel_cuda_3(results, delta_path, alpha_arr, beta_arr, dim, max_lambda,
+                       dyadic_len, dyadic_dim, n_anti_diag, dyadic_order_1, dyadic_order_2, lpb):
+    # Block indices
+    M_idx = int(cuda.blockIdx.x)
+    lambda_group = int(cuda.blockIdx.y)
+
+    # Thread indices: x = position along anti-diagonal, y = local lambda index
+    tj = int(cuda.threadIdx.x)
+    tl = int(cuda.threadIdx.y)
+
+    lambda_ = lambda_group * lpb + tl
+    valid = lambda_ < max_lambda
+
+    beta_frac = beta_arr[M_idx] / (1 << (dyadic_order_1 + dyadic_order_2))
+    twelth = 1. / 12
+
+    shared_memory = cuda.shared.array(shape=0, dtype=numba.float64)
+
+    # Each lambda gets 3 anti-diagonals in shared memory
+    stride = 3 * (dyadic_dim + 1)
+    base = tl * stride
+
+    # Initialise to 1
+    if valid:
+        for i in range(3):
+            shared_memory[base + i * (dyadic_dim + 1) + tj] = 1.
+        if tj == 0:
+            for i in range(3):
+                shared_memory[base + i * (dyadic_dim + 1) + dyadic_dim] = 1.
+
+    cuda.syncthreads()
+
+    pp = base
+    prev = base + (dyadic_dim + 1)
+    nxt = base + 2 * (dyadic_dim + 1)
+
+    for p in range(2, n_anti_diag):
+        if valid:
+            start = max(1, p - dyadic_len + 1)
+            end = min(p, dyadic_dim + 1)
+            j = start + tj
+
+            if j < end:
+                d = (j - 1) >> dyadic_order_2
+                i = p - j
+                ii = (i - 1) >> dyadic_order_1  # 0-based index into delta_path
+
+                delta = delta_path[ii, d]
+                if lambda_ & (1 << d):
+                    deriv = beta_frac * delta
+                else:
+                    deriv = -beta_frac * delta
+
+                deriv_2 = deriv * deriv * twelth
+
+                shared_memory[nxt + j] = (
+                    shared_memory[prev + j] + shared_memory[prev + j - 1]
+                ) * (1. + 0.5 * deriv + deriv_2) - shared_memory[pp + j - 1] * (1. - deriv_2)
+
+        # Single barrier suffices: rotation is a register-only operation
+        cuda.syncthreads()
+        pp, prev, nxt = prev, nxt, pp
+
+    if valid and tj == 0:
+        results[M_idx, lambda_] = lambda_sign(lambda_, dim) * alpha_arr[M_idx] * (shared_memory[prev + dyadic_dim] - 1)
+
+#####################################################################
+# get_coeff_cuda_4, get_kernel_cuda_4: minimal-overhead version
+# - Reads path directly with multi_index (no reorder_path or delta_path)
+# - Pre-computed alpha/beta passed in (no torch.linspace/get_alpha per call)
+# - Atomic sum inside kernel (no separate torch.sum)
+# - Normalization folded into beta_frac (no separate max/divide)
+#####################################################################
+
+def prepare_coeff_cuda(path, multi_index, scaling_depth, dyadic_order_1, dyadic_order_2):
+    """Pre-compute all parameters for repeated coeff_cuda_4 calls with the same path/multi_index/params."""
+    import torch
+    dim = len(multi_index)
+    path_length = path.shape[0]
+    max_lambda = 1 << dim
+
+    dyadic_len = ((path_length - 1) << dyadic_order_1) + 1
+    dyadic_dim = (dim << dyadic_order_2)
+    num_anti_diag = dyadic_len + dyadic_dim
+
+    # Fill one warp: choose lpb to maximize threads while staying <= 32 (one warp)
+    lpb = max(1, min(32 // max(dyadic_dim, 1), max_lambda))
+    num_lambda_groups = (max_lambda + lpb - 1) // lpb
+
+    # Shared memory: delta_path cache + anti-diagonal buffers per lambda
+    # Fall back to global reads if delta cache exceeds shared memory limit (48KB)
+    antidiag_size = lpb * 3 * (dyadic_dim + 1)  # number of doubles
+    delta_cache_size = (path_length - 1) * dim  # number of doubles
+    if (delta_cache_size + antidiag_size) * 8 > 47000:
+        delta_cache_size = 0  # disable cache, kernel reads path directly
+    sharedmem = (delta_cache_size + antidiag_size) * 8  # bytes
+
+    # Pre-compute beta and alpha
+    beta = torch.linspace(0.1, 1, scaling_depth + 1, dtype=torch.float64, device='cuda') if scaling_depth > 0 else torch.ones(1, dtype=torch.float64, device='cuda')
+    alpha = get_alpha(beta, scaling_depth, dim, 'cuda')
+
+    # Pre-compute normalization
+    scaling = float(torch.max(torch.abs(path)))
+    inv_scaling = 1.0 / scaling if scaling > 0 else 1.0
+    scale_factor = (scaling * 0.5) ** dim  # combines 0.5^dim * scaling^dim
+
+    # Multi-index as device array
+    mi_device = torch.tensor(multi_index, dtype=torch.int64, device='cuda')
+
+    # Pre-allocate result buffer
+    result_buf = torch.zeros(1, dtype=torch.float64, device='cuda')
+
+    grid = (scaling_depth + 1, num_lambda_groups)
+    block = (dyadic_dim, lpb)
+
+    # Store as tuple for fast unpacking (avoids dict lookup overhead)
+    return (result_buf, path, mi_device, alpha, beta,
+            dim, max_lambda, dyadic_len, dyadic_dim,
+            num_anti_diag, dyadic_order_1, dyadic_order_2,
+            lpb, inv_scaling, scale_factor,
+            grid, block, sharedmem, delta_cache_size)
+
+
+def get_coeff_cuda_4(prepared):
+    """Single kernel launch using pre-computed parameters. Returns scalar tensor on CUDA."""
+    (result_buf, path, mi_device, alpha, beta,
+     dim, max_lambda, dyadic_len, dyadic_dim,
+     num_anti_diag, dyadic_order_1, dyadic_order_2,
+     lpb, inv_scaling, scale_factor,
+     grid, block, sharedmem, delta_cache_size) = prepared
+    result_buf.zero_()
+    get_kernel_cuda_4[grid, block, 0, sharedmem](
+        result_buf, path, mi_device, alpha, beta,
+        dim, max_lambda, dyadic_len, dyadic_dim,
+        num_anti_diag, dyadic_order_1, dyadic_order_2,
+        lpb, inv_scaling, scale_factor, delta_cache_size
+    )
+    return result_buf
+
+
+@cuda.jit('void(float64[:],float64[:,:],int64[:],float64[:],float64[:],int64,int64,int64,int64,int64,int64,int64,int64,float64,float64,int64)', fastmath=True)
+def get_kernel_cuda_4(result_buf, path, multi_index, alpha_arr, beta_arr,
+                       dim, max_lambda, dyadic_len, dyadic_dim, n_anti_diag,
+                       dyadic_order_1, dyadic_order_2, lpb, inv_scaling, scale_factor,
+                       delta_cache_size):
+    M_idx = int(cuda.blockIdx.x)
+    lambda_group = int(cuda.blockIdx.y)
+    tj = int(cuda.threadIdx.x)
+    tl = int(cuda.threadIdx.y)
+    tid = tl * dyadic_dim + tj
+
+    lambda_ = lambda_group * lpb + tl
+    valid = lambda_ < max_lambda
+
+    # Fold normalization (1/scaling) into beta_frac
+    beta_frac = beta_arr[M_idx] * inv_scaling / (1 << (dyadic_order_1 + dyadic_order_2))
+    twelth = 1. / 12
+
+    shared_memory = cuda.shared.array(shape=0, dtype=numba.float64)
+
+    # Cooperatively load path increments into shared memory cache
+    path_len_minus_1 = path.shape[0] - 1
+    total_threads = dyadic_dim * lpb
+    for idx in range(tid, delta_cache_size, total_threads):
+        seg = idx // dim
+        ch = idx % dim
+        d_channel = multi_index[ch]
+        shared_memory[idx] = path[seg + 1, d_channel] - path[seg, d_channel]
+
+    cuda.syncthreads()
+
+    # Anti-diagonal buffers start after delta cache
+    stride = 3 * (dyadic_dim + 1)
+    base = delta_cache_size + tl * stride
+
+    if valid:
+        for i in range(3):
+            shared_memory[base + i * (dyadic_dim + 1) + tj] = 1.
+        if tj == 0:
+            for i in range(3):
+                shared_memory[base + i * (dyadic_dim + 1) + dyadic_dim] = 1.
+
+    cuda.syncthreads()
+
+    pp = base
+    prev = base + (dyadic_dim + 1)
+    nxt = base + 2 * (dyadic_dim + 1)
+
+    for p in range(2, n_anti_diag):
+        if valid:
+            start = max(1, p - dyadic_len + 1)
+            end = min(p, dyadic_dim + 1)
+            j = start + tj
+
+            if j < end:
+                d = (j - 1) >> dyadic_order_2
+                i = p - j
+                ii = (i - 1) >> dyadic_order_1
+
+                # Read delta: shared memory cache if available, else global
+                if delta_cache_size > 0:
+                    delta = shared_memory[ii * dim + d]
+                else:
+                    d_channel = multi_index[d]
+                    delta = path[ii + 1, d_channel] - path[ii, d_channel]
+                if lambda_ & (1 << d):
+                    deriv = beta_frac * delta
+                else:
+                    deriv = -beta_frac * delta
+
+                deriv_2 = deriv * deriv * twelth
+
+                shared_memory[nxt + j] = (
+                    shared_memory[prev + j] + shared_memory[prev + j - 1]
+                ) * (1. + 0.5 * deriv + deriv_2) - shared_memory[pp + j - 1] * (1. - deriv_2)
+
+        cuda.syncthreads()
+        pp, prev, nxt = prev, nxt, pp
+
+    # Atomic add: fuse sum + scaling into one operation
+    if valid and tj == 0:
+        val = lambda_sign(lambda_, dim) * alpha_arr[M_idx] * (shared_memory[prev + dyadic_dim] - 1) * scale_factor
+        cuda.atomic.add(result_buf, 0, val)
+
+
+#####################################################################
 # A serial implementation on CUDA for an apples-to-apples comparison
 # For timing purposes only
 #####################################################################
@@ -349,3 +614,118 @@ def run_chen_cuda(path, result):
 
     #Store result
     result[0] = shared_memory[last_coeffs_idx + dim]
+
+#####################################################################
+# Parallel-in-time Chen's relation: O(log(L)*n) parallel complexity
+# Uses bottom-up iterative doubling with sub-sequence coefficient matrices
+#####################################################################
+
+@cuda.jit('void(float64[:,:], float64[:,:,:], int64, int64)', fastmath=True)
+def init_chen_base_segments(path, coeffs, num_segments, n):
+    """
+    Initialize sub-sequence coefficients for single linear segments.
+    For segment s (path[s] to path[s+1]):
+        coeffs[s, j, k] = S(hat_x_s)^{(j,...,k)} = prod_{l=j}^{k} delta_x[l] / (k-j+1)!
+    """
+    seg_idx = int(cuda.blockIdx.x)
+    if seg_idx >= num_segments:
+        return
+
+    j = int(cuda.threadIdx.x)
+    k = int(cuda.threadIdx.y)
+
+    if j >= n or k >= n:
+        return
+
+    if j > k:
+        coeffs[seg_idx, j, k] = 0.0
+        return
+
+    result = 1.0
+    for l in range(j, k + 1):
+        result *= (path[seg_idx + 1, l] - path[seg_idx, l]) / (l - j + 1)
+
+    coeffs[seg_idx, j, k] = result
+
+
+@cuda.jit('void(float64[:,:,:], float64[:,:,:], int64, int64)', fastmath=True)
+def combine_chen_segments(coeffs_in, coeffs_out, num_pairs, n):
+    """
+    Combine adjacent segment pairs using Chen's relation.
+    combined[j,k] = left[j,k] + right[j,k] + sum_{m=j}^{k-1} left[j,m] * right[m+1,k]
+    """
+    pair_idx = int(cuda.blockIdx.x)
+    if pair_idx >= num_pairs:
+        return
+
+    j = int(cuda.threadIdx.x)
+    k = int(cuda.threadIdx.y)
+
+    if j >= n or k >= n:
+        return
+
+    if j > k:
+        coeffs_out[pair_idx, j, k] = 0.0
+        return
+
+    left_idx = 2 * pair_idx
+    right_idx = 2 * pair_idx + 1
+
+    val = coeffs_in[left_idx, j, k] + coeffs_in[right_idx, j, k]
+    for m in range(j, k):
+        val += coeffs_in[left_idx, j, m] * coeffs_in[right_idx, m + 1, k]
+
+    coeffs_out[pair_idx, j, k] = val
+
+
+def chen_parallel_time_cuda_(path):
+    """
+    Parallel-in-time Chen's relation. O(log(L)*n) parallel complexity.
+    Uses bottom-up iterative doubling: initialize single-segment coefficients,
+    then combine adjacent pairs until one segment remains.
+
+    Uses ping-pong buffers to avoid per-round memory allocation.
+
+    path: (L, n) float64 tensor on CUDA, already reordered to multi-index channels.
+    Returns: float, the signature coefficient S(path)^{(0,1,...,n-1)}
+    """
+    import torch
+    n = path.shape[1]
+    L = path.shape[0]
+    num_segments = L - 1
+
+    if num_segments <= 0:
+        return 0.0
+
+    if n == 0:
+        return 1.0
+
+    threads = (n, n)
+
+    # Pre-allocate two ping-pong buffers of maximum size
+    buf_a = torch.zeros((num_segments, n, n), dtype=torch.float64, device='cuda')
+    buf_b = torch.zeros((num_segments, n, n), dtype=torch.float64, device='cuda')
+
+    # Level 0: initialize base segments into buf_a
+    init_chen_base_segments[num_segments, threads](path, buf_a, num_segments, n)
+
+    # Iteratively combine adjacent pairs, swapping buffers each round
+    src, dst = buf_a, buf_b
+    current_segments = num_segments
+    while current_segments > 1:
+        num_pairs = current_segments // 2
+        has_leftover = (current_segments % 2) == 1
+        new_segments = num_pairs + (1 if has_leftover else 0)
+
+        if num_pairs > 0:
+            combine_chen_segments[num_pairs, threads](src, dst, num_pairs, n)
+
+        # Carry over unpaired last segment
+        if has_leftover:
+            dst[new_segments - 1] = src[current_segments - 1]
+
+        src, dst = dst, src
+        current_segments = new_segments
+
+    # Result is in src (last written buffer)
+    return float(src[0, 0, n - 1].cpu())

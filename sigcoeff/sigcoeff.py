@@ -66,8 +66,8 @@ def coeff_(path, multi_index, dyadic_order = 2, scaling_depth = 2, parallel = Tr
         if full:
             result = get_coeff_cuda(path_at_multi_index.cuda(), scaling_depth, dyadic_order_1, dyadic_order_2, full = True)
         else:
-            #get_coeff_cuda_2 does not store the grid so is more memory efficient if we're only interested in one coefficient
-            result = get_coeff_cuda_2(path_at_multi_index.cuda(), scaling_depth, dyadic_order_1, dyadic_order_2)
+            #get_coeff_cuda_3: optimised single-coefficient kernel (batched lambdas, precomputed increments)
+            result = get_coeff_cuda_3(path_at_multi_index.cuda(), scaling_depth, dyadic_order_1, dyadic_order_2)
 
     if normalise:
         if full:
@@ -161,3 +161,20 @@ def coeff_chen_cuda(path, multi_index):
         result = chen_cuda_(path_at_multi_index).cpu()
 
     return float(result)
+
+def coeff_chen_parallel_time_cuda(path, multi_index):
+    """
+    Computes the signature coefficient S(X)^{multi_index} using parallel-in-time Chen's relation on GPU.
+    Uses bottom-up iterative doubling with O(log(L)*n) parallel complexity.
+
+    :param path: Underlying path. Should be a torch.Tensor of shape (path length, path dimension)
+    :param multi_index: Array-like multi-index of signature coefficient to compute
+    :return: float
+    """
+
+    _multi_index = list(multi_index)
+    path_at_multi_index = reorder_path(path, _multi_index)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=NumbaPerformanceWarning)
+        return chen_parallel_time_cuda_(path_at_multi_index)

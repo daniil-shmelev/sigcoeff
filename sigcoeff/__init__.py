@@ -1,1 +1,1 @@
-from .sigcoeff import coeff, coeff_cuda_serial, coeff_chen_cython, coeff_chen_cuda
+from .sigcoeff import coeff, coeff_cuda_serial, coeff_chen_cython, coeff_chen_cuda, coeff_chen_parallel_time_cuda
